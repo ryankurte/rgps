@@ -10,6 +10,7 @@ use tokio::{
     select,
     sync::{mpsc::UnboundedSender, oneshot::Sender as OneshotSender},
     task::JoinHandle,
+    time::{self, Duration},
 };
 
 use ntrip_client::{MountInfo, NtripClient, NtripHandle};
@@ -36,7 +37,7 @@ pub struct NtripActor {
 
 struct CurrentMount {
     info: MountInfo,
-    _handle: NtripHandle<()>,
+    handle: NtripHandle<()>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -80,29 +81,43 @@ impl NtripActor {
         config: Ntrip,
         ntrip_tx: UnboundedSender<(Message, Vec<u8>)>,
     ) -> Result<Self, Error> {
+        let ctx = NtripContext::new(config, ntrip_tx).await?;
+        Ok(Self::start(ctx, Duration::from_secs(5)))
+    }
+
+    fn start(mut ctx: NtripContext, check_period: Duration) -> Self {
         let (cmd_tx, mut cmd_rx) =
             tokio::sync::mpsc::unbounded_channel::<(NtripCmd, OneshotSender<NtripRes>)>();
 
-        // Setup the NTRIP context and spawn the actor task
-        let mut ctx = NtripContext::new(config, ntrip_tx).await?;
-
         let _handle = tokio::task::spawn(async move {
+            let mut check = time::interval(check_period);
+            let mut delay = check_period;
             loop {
                 select! {
-                    // Handle incoming commands
-                    Some((msg, tx)) = cmd_rx.recv() => {
-                        let res = ctx.handle_cmd(msg).await;
-                        let _ = tx.send(res);
+                    cmd = cmd_rx.recv() => {
+                        let Some((msg, tx)) = cmd else {
+                            debug!("NTRIP command channel closed, exiting NTRIP actor");
+                            return Ok(());
+                        };
+                        let _ = tx.send(ctx.handle_cmd(msg).await);
                     },
-                    else => {
-                        debug!("NTRIP command channel closed, exiting NTRIP actor");
-                        return Ok(());
+                    // Stationary receivers may never send another location update.
+                    _ = check.tick(), if ctx.mount.is_some() => {
+                        delay = match ctx.check_mount().await {
+                            Ok(()) => check_period,
+                            Err(e) => {
+                                warn!("NTRIP remount failed: {e}");
+                                (delay * 2).min(Duration::from_secs(60))
+                            }
+                        };
+                        // Don't catch up missed ticks after a slow caster response.
+                        check.reset_after(delay);
                     },
                 }
             }
         });
 
-        Ok(Self { cmd_tx, _handle })
+        Self { cmd_tx, _handle }
     }
 
     /// Send a command to the NTRIP actor and await the response
@@ -157,6 +172,26 @@ impl NtripContext {
         })
     }
 
+    fn running_mount(&self) -> Option<&CurrentMount> {
+        self.mount.as_ref().filter(|m| m.handle.is_running())
+    }
+
+    async fn check_mount(&mut self) -> Result<(), Error> {
+        if self.running_mount().is_some() {
+            return Ok(());
+        }
+
+        // Keep the stopped handle until a replacement succeeds so subsequent
+        // checks retry even if the caster is temporarily unavailable.
+        if let Some(location) = self.location {
+            warn!("NTRIP stream stopped, trying to remount");
+            time::timeout(Duration::from_secs(15), self.update_location(location))
+                .await
+                .map_err(|_| anyhow::anyhow!("NTRIP remount timed out"))??;
+        }
+        Ok(())
+    }
+
     async fn update_location(&mut self, location: Location) -> Result<Option<MountInfo>, Error> {
         trace!(
             "Update location to ({}, {})",
@@ -169,7 +204,7 @@ impl NtripContext {
 
         // If we have a mount, check if it's within the distance threshold.
         // Otherwise, we'll try find a new one.
-        match &self.mount {
+        match self.running_mount() {
             Some(m) => {
                 let distance = m
                     .info
@@ -229,7 +264,7 @@ impl NtripContext {
         // Update the current mount handle
         self.mount = Some(CurrentMount {
             info: nearest.clone(),
-            _handle: handle,
+            handle,
         });
 
         // Return the new mount info
@@ -239,7 +274,7 @@ impl NtripContext {
     async fn handle_cmd(&mut self, msg: NtripCmd) -> NtripRes {
         match msg {
             NtripCmd::GetState => {
-                let state = match self.mount.as_ref() {
+                let state = match self.running_mount() {
                     Some(m) => NtripState::Running(m.info.clone()),
                     None => NtripState::Available,
                 };
@@ -293,5 +328,91 @@ impl TryFrom<NtripRes> for NtripState {
             NtripRes::Error(e) => Err(e),
             _ => Err(Error::UnexpectedResponse),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ntrip_client::{NtripConfig, NtripCredentials};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::{TcpListener, TcpStream},
+        sync::mpsc::unbounded_channel,
+        time::{Duration, timeout},
+    };
+
+    // One sourcetable request followed by one mount request. Keep the
+    // returned socket open until the test wants the correction stream to end.
+    async fn mount(caster: &TcpListener, status: &str) -> TcpStream {
+        let table = "STR;TEST;Test;RTCM 3;1005;2;GPS;SNIP;AUS;-37.5;145.0;0;0;test;none;N;N;0;\r\nENDSOURCETABLE\r\n";
+        for path in ["/", "/TEST"] {
+            let (socket, _) = caster.accept().await.unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with(&format!("GET {path} HTTP/")));
+            while line != "\r\n" {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            }
+            let mut socket = reader.into_inner();
+            if path == "/TEST" {
+                let response = format!("HTTP/1.0 {status}\r\n\r\n");
+                socket.write_all(response.as_bytes()).await.unwrap();
+                return socket;
+            }
+            let response = format!(
+                "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{table}",
+                table.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+        unreachable!()
+    }
+
+    #[tokio::test]
+    async fn reconnects_without_movement_after_eof_and_a_failed_retry() {
+        timeout(Duration::from_secs(10), async {
+            let caster = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let config = Ntrip {
+                host: NtripConfig {
+                    host: "127.0.0.1".into(),
+                    port: caster.local_addr().unwrap().port(),
+                    use_tls: false,
+                },
+                ntrip_creds: NtripCredentials::default(),
+                distance_threshold: 10_000.0,
+            };
+            let (tx, mut rx) = unbounded_channel();
+            let ctx = NtripContext::new(config, tx).await.unwrap();
+            let actor = NtripActor::start(ctx, Duration::from_millis(100));
+            let location = Location::new(-37.51, 145.0);
+            let (result, first) =
+                tokio::join!(actor.update_location(location), mount(&caster, "200 OK"));
+            let running = NtripState::Running(result.unwrap().unwrap());
+            assert_eq!(actor.get_state().await.unwrap(), running);
+            assert_eq!(actor.update_location(location).await.unwrap(), None);
+
+            drop(first);
+            // No further location updates. The caster refuses the first retry.
+            drop(mount(&caster, "503 Unavailable").await);
+            assert_eq!(actor.get_state().await.unwrap(), NtripState::Available);
+
+            let mut second = mount(&caster, "200 OK").await;
+            assert_eq!(actor.get_state().await.unwrap(), running);
+            // RTCM 1005, station 1, zero coordinates and a valid CRC24Q.
+            let frame = [
+                0xd3, 0, 19, 0x3e, 0xd0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x36,
+                0xfa, 0xb9,
+            ];
+            second.write_all(&frame).await.unwrap();
+            assert_eq!(rx.recv().await.unwrap().1, frame);
+
+            drop(actor.cmd_tx);
+            actor._handle.await.unwrap().unwrap();
+        })
+        .await
+        .expect("timed out waiting for the NTRIP actor");
     }
 }
